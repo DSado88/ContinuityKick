@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 import UserNotifications
-import AVFoundation
+import ContinuityKickCore
 
 @main
 struct ContinuityKickApp: App {
@@ -14,330 +14,136 @@ struct ContinuityKickApp: App {
     }
 }
 
-struct CameraInfo {
-    let name: String
-    let type: CameraType
-    let isConnected: Bool
-    let uniqueID: String
+class AppDelegate: NSObject, NSApplicationDelegate, ContinuityKickDelegate, MenuActions {
+    private var statusItem: NSStatusItem?
+    private var healthMonitor: CameraHealthMonitor!
+    private var restarter: ServiceRestarter!
+    private var systemMonitor: SystemStateMonitor!
+    private var menuBuilder: MenuBuilder!
 
-    enum CameraType {
-        case builtIn
-        case continuity
-        case external
-
-        var icon: String {
-            switch self {
-            case .builtIn: return "laptopcomputer"
-            case .continuity: return "iphone"
-            case .external: return "web.camera"
-            }
-        }
-
-        var label: String {
-            switch self {
-            case .builtIn: return "Built-in"
-            case .continuity: return "Continuity"
-            case .external: return "External"
-            }
-        }
+    private var autoRecoveryEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "autoRecoveryEnabled") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoRecoveryEnabled") }
     }
-}
 
-class AppDelegate: NSObject, NSApplicationDelegate {
-    var statusItem: NSStatusItem?
-    var lastRestartTime: Date?
-    var refreshTimer: Timer?
-    var cameras: [CameraInfo] = []
-    var deviceObserver: NSObjectProtocol?
+    // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Hide dock icon
         NSApp.setActivationPolicy(.accessory)
-
-        // Request notification permission
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
 
-        setupMenuBar()
-        refreshCameras()
+        // Setup components
+        healthMonitor = CameraHealthMonitor()
+        healthMonitor.delegate = self
 
-        // Observe device connections/disconnections
-        deviceObserver = NotificationCenter.default.addObserver(
-            forName: .AVCaptureDeviceWasConnected,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.refreshCameras()
+        restarter = ServiceRestarter()
+        restarter.delegate = self
+        restarter.healthMonitor = healthMonitor
+
+        systemMonitor = SystemStateMonitor()
+        systemMonitor.delegate = self
+
+        menuBuilder = MenuBuilder()
+        menuBuilder.actions = self
+        menuBuilder.autoRecoveryEnabled = autoRecoveryEnabled
+
+        // Setup menu bar
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem?.button {
+            button.image = NSImage(systemSymbolName: "camera.circle", accessibilityDescription: "ContinuityKick")
         }
 
-        NotificationCenter.default.addObserver(
-            forName: .AVCaptureDeviceWasDisconnected,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.refreshCameras()
-        }
+        // Start monitoring
+        healthMonitor.start()
+        systemMonitor.start()
 
-        // Also refresh periodically (every 10 seconds) as backup
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
-            self?.refreshCameras()
-        }
+        updateUI()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        refreshTimer?.invalidate()
-        if let observer = deviceObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        healthMonitor.stop()
+        systemMonitor.stop()
     }
 
-    func setupMenuBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    // MARK: - ContinuityKickDelegate
 
-        if let button = statusItem?.button {
-            button.image = NSImage(systemSymbolName: "camera.circle", accessibilityDescription: "Continuity Kick")
+    func cameraHealthDidChange(_ health: CameraHealth) {
+        menuBuilder.cameraHealth = health
+        menuBuilder.allDevices = healthMonitor.allDevices
+
+        // Auto-recovery logic
+        if autoRecoveryEnabled && !systemMonitor.isStabilizing {
+            switch health {
+            case .blackFrames(let duration) where duration > 3.0:
+                restarter.attemptRecoveryIfAllowed()
+            case .frozenFrame(let duration) where duration > 15.0:
+                restarter.attemptRecoveryIfAllowed()
+            case .noFrames(let duration) where duration > 5.0:
+                restarter.attemptRecoveryIfAllowed()
+            case .healthy:
+                restarter.reportHealthy()
+            default:
+                break
+            }
+
+            if health.isProblematic {
+                restarter.reportUnhealthy()
+            }
         }
 
-        updateMenu()
+        updateUI()
+    }
+
+    func recoveryStateDidChange(_ state: RecoveryState) {
+        menuBuilder.recoveryState = state
+        menuBuilder.restartStatusSummary = restarter.statusSummary
+        menuBuilder.lastActionSummary = restarter.lastActionSummary
+        updateUI()
+    }
+
+    func systemStateDidChange(_ state: SystemState) {
+        menuBuilder.systemState = state
+        updateUI()
+    }
+
+    // MARK: - MenuActions
+
+    func manualRestart(full: Bool) {
+        restarter.manualRestart(full: full)
+    }
+
+    func toggleAutoRecovery() {
+        autoRecoveryEnabled.toggle()
+        menuBuilder.autoRecoveryEnabled = autoRecoveryEnabled
+        if autoRecoveryEnabled {
+            restarter.resetAttemptCount()
+        }
+        updateUI()
     }
 
     func refreshCameras() {
-        let discoverySession = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [
-                .builtInWideAngleCamera,
-                .continuityCamera,
-                .external
-            ],
-            mediaType: .video,
-            position: .unspecified
-        )
-
-        cameras = discoverySession.devices.map { device in
-            let type: CameraInfo.CameraType
-            switch device.deviceType {
-            case .builtInWideAngleCamera:
-                type = .builtIn
-            case .continuityCamera:
-                type = .continuity
-            default:
-                type = .external
-            }
-
-            return CameraInfo(
-                name: device.localizedName,
-                type: type,
-                isConnected: device.isConnected,
-                uniqueID: device.uniqueID
-            )
-        }
-
-        updateStatusIcon()
-        updateMenu()
+        healthMonitor.start()
+        systemMonitor.refresh()
+        updateUI()
     }
 
-    func updateStatusIcon() {
-        let hasContinuity = cameras.contains { $0.type == .continuity && $0.isConnected }
-
-        DispatchQueue.main.async {
-            if let button = self.statusItem?.button {
-                let symbolName = hasContinuity ? "camera.circle.fill" : "camera.circle"
-                button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Continuity Kick")
-
-                // Add green tint when continuity camera is connected
-                if hasContinuity {
-                    button.contentTintColor = .systemGreen
-                } else {
-                    button.contentTintColor = nil
-                }
-            }
-        }
-    }
-
-    func updateMenu() {
-        let menu = NSMenu()
-
-        // Connected Cameras section
-        let camerasHeader = NSMenuItem(title: "Connected Cameras", action: nil, keyEquivalent: "")
-        camerasHeader.isEnabled = false
-        menu.addItem(camerasHeader)
-
-        if cameras.isEmpty {
-            let noCameras = NSMenuItem(title: "  No cameras found", action: nil, keyEquivalent: "")
-            noCameras.isEnabled = false
-            menu.addItem(noCameras)
-        } else {
-            for camera in cameras {
-                let statusEmoji = camera.isConnected ? "🟢" : "⚪️"
-                let item = NSMenuItem(
-                    title: "\(statusEmoji) \(camera.name) (\(camera.type.label))",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                item.isEnabled = false
-                menu.addItem(item)
-            }
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Refresh cameras
-        let refreshItem = NSMenuItem(
-            title: "Refresh Cameras",
-            action: #selector(refreshCamerasAction),
-            keyEquivalent: "f"
-        )
-        refreshItem.keyEquivalentModifierMask = [.command]
-        refreshItem.target = self
-        menu.addItem(refreshItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Quick restart (most common)
-        let quickRestart = NSMenuItem(
-            title: "Restart Camera Services",
-            action: #selector(restartCameraServices),
-            keyEquivalent: "r"
-        )
-        quickRestart.keyEquivalentModifierMask = [.command]
-        quickRestart.target = self
-        menu.addItem(quickRestart)
-
-        // Full restart including Bluetooth
-        let fullRestart = NSMenuItem(
-            title: "Full Restart (+ Bluetooth)",
-            action: #selector(fullRestartServices),
-            keyEquivalent: "R"
-        )
-        fullRestart.keyEquivalentModifierMask = [.command, .shift]
-        fullRestart.target = self
-        menu.addItem(fullRestart)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Status
-        if let lastRestart = lastRestartTime {
-            let formatter = RelativeDateTimeFormatter()
-            formatter.unitsStyle = .abbreviated
-            let relativeTime = formatter.localizedString(for: lastRestart, relativeTo: Date())
-            let statusItem = NSMenuItem(title: "Last restart: \(relativeTime)", action: nil, keyEquivalent: "")
-            statusItem.isEnabled = false
-            menu.addItem(statusItem)
-            menu.addItem(NSMenuItem.separator())
-        }
-
-        // Quit
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem?.menu = menu
-    }
-
-    @objc func refreshCamerasAction() {
-        refreshCameras()
-    }
-
-    @objc func restartCameraServices() {
-        setStatusIcon(restarting: true)
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let services = [
-                "ContinuityCaptureAgent",
-                "rapportd",
-                "sharingd",
-                "mediacontinuityd"
-            ]
-
-            for service in services {
-                self?.killProcess(named: service)
-            }
-
-            // Wait for services to restart
-            Thread.sleep(forTimeInterval: 2.0)
-
-            DispatchQueue.main.async {
-                self?.lastRestartTime = Date()
-                self?.refreshCameras()
-                self?.showNotification(title: "Continuity Kick", body: "Camera services restarted")
-            }
-        }
-    }
-
-    @objc func fullRestartServices() {
-        setStatusIcon(restarting: true)
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // Kill camera services
-            let services = [
-                "ContinuityCaptureAgent",
-                "rapportd",
-                "sharingd",
-                "mediacontinuityd",
-                "VDCAssistant",
-                "AppleCameraAssistant"
-            ]
-
-            for service in services {
-                self?.killProcess(named: service)
-            }
-
-            // Signal bluetoothd to refresh (HUP signal)
-            self?.signalProcess(named: "bluetoothd", signal: SIGHUP)
-
-            // Wait for services to restart
-            Thread.sleep(forTimeInterval: 3.0)
-
-            DispatchQueue.main.async {
-                self?.lastRestartTime = Date()
-                self?.refreshCameras()
-                self?.showNotification(title: "Continuity Kick", body: "Full restart complete (including Bluetooth refresh)")
-            }
-        }
-    }
-
-    func killProcess(named name: String) {
-        let task = Process()
-        task.launchPath = "/usr/bin/killall"
-        task.arguments = [name]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        try? task.run()
-        task.waitUntilExit()
-    }
-
-    func signalProcess(named name: String, signal: Int32) {
-        let task = Process()
-        task.launchPath = "/usr/bin/pkill"
-        task.arguments = ["-\(signal)", name]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        try? task.run()
-        task.waitUntilExit()
-    }
-
-    func setStatusIcon(restarting: Bool) {
-        DispatchQueue.main.async {
-            if let button = self.statusItem?.button {
-                button.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.camera", accessibilityDescription: "Restarting...")
-                button.contentTintColor = .systemOrange
-            }
-        }
-    }
-
-    func showNotification(title: String, body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-
-        let request = UNNotificationRequest(
-            identifier: UUID().uuidString,
-            content: content,
-            trigger: nil
-        )
-
-        UNUserNotificationCenter.current().add(request)
-    }
-
-    @objc func quitApp() {
+    func quit() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - UI Updates
+
+    private func updateUI() {
+        let (symbolName, tintColor) = menuBuilder.statusIcon(
+            for: menuBuilder.cameraHealth,
+            recovery: menuBuilder.recoveryState
+        )
+
+        if let button = statusItem?.button {
+            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ContinuityKick")
+            button.contentTintColor = tintColor
+        }
+
+        statusItem?.menu = menuBuilder.buildMenu()
     }
 }
