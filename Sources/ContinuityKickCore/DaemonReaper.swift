@@ -6,6 +6,7 @@ public struct DaemonKillResult: Equatable {
         case killed            // process existed and was signalled
         case notRunning        // nothing to kill (benign)
         case permissionDenied  // owned by another user / root
+        case skipped(String)   // deliberately not killed (e.g. active call audio)
         case error(String)     // anything else
     }
 
@@ -63,9 +64,15 @@ public struct DaemonReaper: Sendable {
 
     // MARK: - Tier 1: user-space
 
-    public func reapUserSpace() -> [DaemonKillResult] {
+    /// Kill the user-space daemons, except any named in `skip` (which are reported
+    /// `.skipped`). Used to spare `avconferenced` when it's actively carrying a
+    /// FaceTime/Phone call so we don't clobber another app's call-audio capture.
+    public func reapUserSpace(skip: [String: String] = [:]) -> [DaemonKillResult] {
         Self.userSpaceDaemons.map { name in
-            DaemonKillResult(name: name, status: Self.classifyKillall(runner.run("/usr/bin/killall", [name])))
+            if let reason = skip[name] {
+                return DaemonKillResult(name: name, status: .skipped(reason))
+            }
+            return DaemonKillResult(name: name, status: Self.classifyKillall(runner.run("/usr/bin/killall", [name])))
         }
     }
 
@@ -156,11 +163,18 @@ public enum ReapSummary {
     public static func describe(_ results: [DaemonKillResult]) -> String {
         let killed = results.filter { $0.status == .killed }.map(\.name)
         let denied = results.filter { $0.status == .permissionDenied }.map(\.name)
+        let skipped = results.compactMap { r -> String? in
+            if case .skipped = r.status { return r.name }
+            return nil
+        }
         var parts: [String] = []
         if killed.isEmpty {
             parts.append("no daemons needed killing")
         } else {
             parts.append("killed \(killed.joined(separator: ", "))")
+        }
+        if !skipped.isEmpty {
+            parts.append("skipped \(skipped.joined(separator: ", ")) (call active)")
         }
         if !denied.isEmpty {
             parts.append("denied: \(denied.joined(separator: ", "))")

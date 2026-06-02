@@ -39,6 +39,24 @@ final class DaemonReaperTests: XCTestCase {
         XCTAssertTrue(runner.privilegedScripts.isEmpty)
     }
 
+    func testSkipSparesNamedDaemonAndStillKillsOthers() {
+        let runner = MockRunner()
+        let reaper = DaemonReaper(runner: runner)
+        let results = reaper.reapUserSpace(skip: ["avconferenced": "call active"])
+
+        // avconferenced must NOT be killed…
+        let killed = runner.calls.filter { $0.path == "/usr/bin/killall" }.flatMap(\.args)
+        XCTAssertFalse(killed.contains("avconferenced"))
+        // …but the other three still are.
+        XCTAssertEqual(killed, ["ContinuityCaptureAgent", "sharingd", "rapportd"])
+
+        let avc = results.first { $0.name == "avconferenced" }
+        XCTAssertEqual(avc?.status, .skipped("call active"))
+
+        let summary = ReapSummary.describe(results)
+        XCTAssertTrue(summary.contains("skipped avconferenced"), "summary was: \(summary)")
+    }
+
     func testClassifyKillall() {
         XCTAssertEqual(DaemonReaper.classifyKillall(CommandResult(exitCode: 0)), .killed)
         XCTAssertEqual(DaemonReaper.classifyKillall(CommandResult(exitCode: 1, stderr: "No matching processes belonging to you were found")),

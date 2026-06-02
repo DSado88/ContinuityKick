@@ -8,6 +8,8 @@ class ServiceRestarter {
 
     private let policy = RecoveryPolicy()
     private let reaper: DaemonReaper
+    /// Returns true when `avconferenced` is carrying a live call we shouldn't disrupt.
+    private let isCallActive: @Sendable () -> Bool
 
     private var recoveryTask: Task<Void, Never>?
     private var cooldownTask: Task<Void, Never>?
@@ -18,8 +20,10 @@ class ServiceRestarter {
     private var lastRestartOutcome: RecoveryState = .idle
     private var lastReapSummary: String?
 
-    init(runner: CommandRunning = SystemCommandRunner()) {
+    init(runner: CommandRunning = SystemCommandRunner(),
+         isCallActive: @escaping @Sendable () -> Bool = { CallAudioProbe.isAvconferencedInCall() }) {
         self.reaper = DaemonReaper(runner: runner)
+        self.isCallActive = isCallActive
     }
 
     /// All mutations happen on the main thread, so the didSet delegate call is
@@ -96,13 +100,19 @@ class ServiceRestarter {
         // stored on main, so no shared state is mutated concurrently.
         await setState(.killingServices)
         let reaper = self.reaper
+        let isCallActive = self.isCallActive
         let summary: String = await Task.detached {
+            // Spare avconferenced if it's carrying a live call — killing it would
+            // break another app's call-audio capture (e.g. Orchid) and the call's
+            // PID would change underneath it. The other daemons + session bounce
+            // still run, so camera recovery is only mildly weakened.
+            let skip: [String: String] = isCallActive() ? ["avconferenced": "call active"] : [:]
             if full {
-                let u = ReapSummary.describe(reaper.reapUserSpace())
+                let u = ReapSummary.describe(reaper.reapUserSpace(skip: skip))
                 let p = ReapSummary.describe(reaper.reapPrivileged())
                 return "\(u); \(p)"
             } else {
-                return ReapSummary.describe(reaper.reapUserSpace())
+                return ReapSummary.describe(reaper.reapUserSpace(skip: skip))
             }
         }.value
         await MainActor.run {
